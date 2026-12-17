@@ -1,0 +1,71 @@
+name: Join large media uploads
+
+on:
+  push:
+    paths:
+      - 'social-media-temp/*.join'
+
+# One run at a time, so commits never collide.
+concurrency:
+  group: join-media
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  join:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Join the uploaded pieces
+        run: |
+          shopt -s nullglob
+          dir="social-media-temp"
+          for m in "$dir"/*.join; do
+            out="${m%.join}"
+            if [ -f "$out.done" ] || [ -f "$out.error" ]; then continue; fi
+            echo "Joining $out"
+            parts=$(jq -r '.parts' "$m")
+            size=$(jq -r '.size' "$m")
+            : > "$out.tmp"
+            ok=1
+            for i in $(seq 1 "$parts"); do
+              p=$(printf '%s.part%03d' "$out" "$i")
+              if [ ! -f "$p" ]; then
+                echo "Piece $i of $parts is missing." > "$out.error"
+                ok=0
+                break
+              fi
+              cat "$p" >> "$out.tmp"
+            done
+            if [ "$ok" = 1 ]; then
+              actual=$(stat -c %s "$out.tmp")
+              if [ "$actual" = "$size" ]; then
+                mv "$out.tmp" "$out"
+                echo "joined $parts pieces" > "$out.done"
+              else
+                echo "The joined file is $actual bytes, expected $size." > "$out.error"
+              fi
+            fi
+            rm -f "$out.tmp"
+            # The pieces are not needed any more.
+            for p in "$out".part*; do git rm -q --ignore-unmatch "$p"; rm -f "$p"; done
+          done
+
+      - name: Save the joined files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A social-media-temp
+          if git diff --cached --quiet; then
+            echo "Nothing to save"
+          else
+            git commit -m "Join large media uploads"
+            for attempt in 1 2 3; do
+              git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}" && break
+              sleep 3
+            done
+          fi
